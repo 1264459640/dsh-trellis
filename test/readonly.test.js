@@ -21,6 +21,8 @@ const FULL = [
   { name: 'pwsh' },
   { name: 'trellis_state' },
   { name: 'trellis_task_create' },
+  { name: 'trellis_task_bind' },
+  { name: 'trellis_task_unbind' },
   { name: 'trellis_task_skip' },
   { name: 'trellis_task_update' },
   { name: 'trellis_artifact_update' },
@@ -60,6 +62,8 @@ test('undecided trims write/edit and task-write trellis tools, keeps everything 
   assert.ok(!trimmed.has('read'))
   assert.ok(!trimmed.has('trellis_state'))
   assert.ok(!trimmed.has('trellis_task_create'))
+  assert.ok(!trimmed.has('trellis_task_bind'))
+  assert.ok(!trimmed.has('trellis_task_unbind'))
   assert.ok(!trimmed.has('trellis_task_skip'))
   assert.ok(!trimmed.has('skill'))
   assert.ok(!trimmed.has('web_search'))
@@ -71,6 +75,8 @@ test('planning trims write/edit and lifecycle trellis tools, keeps artifact chan
   assert.ok(trimmed.has('write'))
   assert.ok(trimmed.has('edit'))
   assert.ok(trimmed.has('trellis_task_create'))
+  assert.ok(trimmed.has('trellis_task_bind'))
+  assert.ok(trimmed.has('trellis_task_unbind'))
   assert.ok(trimmed.has('trellis_task_skip'))
   assert.ok(trimmed.has('trellis_task_archive'))
   assert.ok(!trimmed.has('trellis_artifact_update'))
@@ -90,6 +96,8 @@ test('applyReadonlyPolicy trims only the denylist tools for undecided, keeps oth
   const kept = names(pruned)
   assert.ok(kept.includes('read'))
   assert.ok(kept.includes('trellis_task_create'))
+  assert.ok(kept.includes('trellis_task_bind'))
+  assert.ok(kept.includes('trellis_task_unbind'))
   assert.ok(kept.includes('trellis_task_skip'))
   assert.ok(kept.includes('trellis_state'))
   // other plugins' tools must survive the trim
@@ -116,6 +124,8 @@ test('applyReadonlyPolicy trims write/edit and lifecycle tools, keeps artifact c
   assert.ok(kept.includes('web_search'), 'web_search from another plugin must be kept in planning')
   assert.ok(!kept.includes('write'))
   assert.ok(!kept.includes('trellis_task_create'))
+  assert.ok(!kept.includes('trellis_task_bind'))
+  assert.ok(!kept.includes('trellis_task_unbind'))
   assert.ok(!kept.includes('trellis_task_skip'))
 })
 
@@ -139,9 +149,13 @@ test('trim sets are the expected export surfaces', () => {
   assert.ok(UNDECIDED_TRIM.has('write'))
   assert.ok(UNDECIDED_TRIM.has('trellis_task_update'))
   assert.ok(!UNDECIDED_TRIM.has('trellis_task_create'))
+  assert.ok(!UNDECIDED_TRIM.has('trellis_task_bind'))
+  assert.ok(!UNDECIDED_TRIM.has('trellis_task_unbind'))
   assert.ok(!UNDECIDED_TRIM.has('trellis_task_skip'))
   assert.ok(PLANNING_TRIM.has('write'))
   assert.ok(PLANNING_TRIM.has('trellis_task_create'))
+  assert.ok(PLANNING_TRIM.has('trellis_task_bind'))
+  assert.ok(PLANNING_TRIM.has('trellis_task_unbind'))
   assert.ok(PLANNING_TRIM.has('trellis_task_skip'))
   assert.ok(!PLANNING_TRIM.has('trellis_artifact_update'))
 })
@@ -155,6 +169,8 @@ const FULL_SECTIONS = [
   { name: 'tool:glob', text: 'Use the glob tool...' },
   { name: 'tool:grep', text: 'Use the grep tool...' },
   { name: 'tool:trellis_task_create', text: 'Create task...' },
+  { name: 'tool:trellis_task_bind', text: 'Bind task...' },
+  { name: 'tool:trellis_task_unbind', text: 'Unbind task...' },
   { name: 'tool:trellis_task_skip', text: 'Skip task...' },
   { name: 'tool:trellis_artifact_update', text: 'Update artifact...' },
   { name: 'tool:web_search', text: 'Search the web...' },
@@ -170,6 +186,8 @@ test('applyReadonlySections trims only denylist tool sections in undecided phase
   assert.ok(names.includes('tool:glob'))
   assert.ok(names.includes('tool:grep'))
   assert.ok(names.includes('tool:trellis_task_create'))
+  assert.ok(names.includes('tool:trellis_task_bind'))
+  assert.ok(names.includes('tool:trellis_task_unbind'))
   assert.ok(names.includes('tool:trellis_task_skip'))
   assert.ok(names.includes('tool:web_search'), 'tool:web_search section from another plugin must be kept')
   assert.ok(!names.includes('tool:write'), 'tool:write section must be pruned')
@@ -188,6 +206,8 @@ test('applyReadonlySections preserves artifact channel and trims denylist sectio
   assert.ok(!names.includes('tool:write'), 'tool:write must be pruned in planning')
   assert.ok(!names.includes('tool:edit'), 'tool:edit must be pruned in planning')
   assert.ok(!names.includes('tool:trellis_task_create'))
+  assert.ok(!names.includes('tool:trellis_task_bind'))
+  assert.ok(!names.includes('tool:trellis_task_unbind'))
   assert.ok(!names.includes('tool:trellis_task_skip'))
 })
 

@@ -44,8 +44,9 @@
    - 三态授权（`lib/readonly.js` `authorizationOf`）：`undecided`（无任务且未跳过）→
      仅裁剪 `write`/`edit` + 任务写工具（`trellis_task_update` / `trellis_artifact_update` /
      `trellis_task_archive` / `trellis_ui_update`），`trellis_state` / `trellis_task_create` /
-     `trellis_task_skip` 与其余工具（含其他插件工具）保留；`planning`（规划型阶段）→
-     仅裁剪 `write`/`edit` + 任务生命周期工具（`trellis_task_create` / `trellis_task_skip` /
+     `trellis_task_skip` / `trellis_task_bind` / `trellis_task_unbind` 与其余工具（含其他插件工具）保留；`planning`（规划型阶段）→
+     仅裁剪 `write`/`edit` + 任务生命周期工具（`trellis_task_create` / `trellis_task_bind` /
+     `trellis_task_unbind` / `trellis_task_skip` /
      `trellis_task_archive` / `trellis_ui_update`），`trellis_state` / `trellis_task_update` /
      `trellis_artifact_update` 与其余工具保留；`authorized`（写码阶段 / completed / 已跳过）→
      完整工具面（不裁剪）。裁剪是 **denylist**（只移除指定工具），不是 allowlist——
@@ -112,6 +113,15 @@
 - **更新任务数据不等于切换会话绑定**（issue-10-21-fix-stale-task-binding）：`updateTaskRecord`
   不写 runtime 指针；显式 `slug` 只选更新目标。否则旧任务更新晚完成会把新建任务的绑定改回旧任务。
   绑定由创建和显式激活/取消激活负责；不得用“先检查再写回指针”的非原子补丁恢复隐式重绑。
+- **新增任务绑定类宿主工具必须三件套同步**（feat-11-11-task-bind-tool）：同时更新
+  ① `lib/readonly.js` 的裁剪集（`undecided` 保留、`planning` 裁剪，否则规划期可切到
+  `in_progress` 任务逃逸只读窗口）；② README/README_EN 工具表与本文件约定 4；
+  ③ `test/readonly.test.js` 的工具面与 `tool:` 段落断言。校验与写盘必须收敛在 `lib/task.js`
+  （`bindSessionToExistingTask`：字符集 → `path.relative` 直接子段并显式拒 `.`/`..` →
+  存在性 → 合法 `status` → 拒绝 `completed` → 复用 `bindTaskPointer`），工具只负责
+  cwd→allowlist→sandboxPolicy→sessionId 解析与 `invalidateSummary`+`refreshSessionSummary`，
+  并用门闩补一条“晚到的 bind 刷新不能覆盖更新的绑定”并发用例。已知分叉：模型工具拒绝
+  `completed`，Web `bind` 路由仅校验存在性——若将来统一校验入口，两处必须同步。
 - **摘要必须读取当前绑定，异步旧读不能覆盖新状态**：创建/更新/skip 完成后都先失效、再从实际
   会话指针刷新，不能直接缓存操作目标（创建的指针写入后也可能已有新绑定）。宿主摘要解析用
   mutation epoch 丢弃并重试过期读；pre-step 遇到 epoch 变化则不发布旧摘要。回归测试须用门闩

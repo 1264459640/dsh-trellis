@@ -1,0 +1,75 @@
+{
+  "title": "新增模型侧任务绑定/解绑工具",
+  "status": "in_progress",
+  "work": {
+    "type": "feat",
+    "mode": "standard",
+    "stage": "check",
+    "execution_lane": "standard"
+  },
+  "description": "插件缺少模型可调用的\"绑定已有任务\"工具，新会话只能新建任务或由人点 Web 徽标手动绑定。新增 trellis_task_bind / trellis_task_unbind 两个 host 工具，复用 bindTaskPointer/unbindTaskPointer，并同步只读裁剪策略、README 与测试。",
+  "steps": [
+    {
+      "id": "impl-task-js",
+      "title": "实现 bindSessionToExistingTask 校验与绑定写入",
+      "status": "completed",
+      "spec": "lib/task.js 新增 bindSessionToExistingTask(dshFs, root, sessionId, slug, opts)：slug 字符集 + path.relative 直接子段校验 → task.json 存在性 → 解析并拒绝 completed → 复用 bindTaskPointer 写本会话指针；错误返回 { ok:false, error }，失败零写盘。",
+      "acceptance": [
+        "合法 slug 绑定成功，写本会话指针并清除 skipped，返回 taskJson 与 sessionFile",
+        "不存在 slug、含 .. 或分隔符、超长 slug 均返回 ok:false 且不调用 writeText",
+        "status=completed 返回 ok:false 且指针不变",
+        "sessionId 缺省时沿用 canonical 指针回退"
+      ],
+      "verification": "ai",
+      "verified": true,
+      "verifiedBy": "ai",
+      "verificationNotes": "lib/task.js 新增 bindSessionToExistingTask：SLUG_CHARSET + 显式拒绝 `.`/`..` + path.relative 直接子段，存在性与 completed 检查全部先于写盘；SLUG_CHARSET 上移到 lib/state.js 作单一事实源，archive.js/artifact.js 改为从 state 导入。"
+    },
+    {
+      "id": "impl-host-tools",
+      "title": "注册 trellis_task_bind / trellis_task_unbind 宿主工具",
+      "status": "completed",
+      "spec": "lib/index.js 在 create 工具后新增两个 defineTool：解析 cwd→allowlist→sandboxPolicy→sessionId，调用 bindSessionToExistingTask / unbindTaskPointer，成功后 invalidateSummary + refreshSessionSummary，输出 lossless JSON（可选字段 oneOf[type,null]）。",
+      "acceptance": [
+        "trellis_task_bind 绑定成功返回 slug/title/status/workType/stage/phase/sessionFile",
+        "trellis_task_unbind 返回 currentTask=null 且摘要变 no-task",
+        "allowlist 未命中与 FS_SANDBOX_DENIED 走既有错误/映射约定",
+        "output.schema 全部 additionalProperties:false 且无 undefined 字段"
+      ],
+      "verification": "ai",
+      "verified": true,
+      "verifiedBy": "ai",
+      "verificationNotes": "lib/index.js 新增两工具注册，沿用 create/skip 的上下文解析与摘要刷新；bind 从 result.taskJson 取 title/status/work.type/work.stage 并用 phaseForTask 派生 phase；unbind 输出 currentTask:null。发现 defineTool 拒绝单元素 oneOf，已改为 type:'null'（probe 验证）。"
+    },
+    {
+      "id": "readonly-and-docs",
+      "title": "同步只读裁剪策略与文档",
+      "status": "completed",
+      "spec": "lib/readonly.js 的 PLANNING_TRIM 增补 bind/unbind，UNDECIDED_TRIM 不变，undecided 指令文案补“或绑定一个已有任务”；README.md / README_EN.md 工具清单与只读表；.trellis/spec/trellis-workflow/task-engine/index.md 约定 4 同步。",
+      "acceptance": [
+        "UNDECIDED_TRIM 不含 bind/unbind，PLANNING_TRIM 含二者",
+        "中英 README 工具清单与裁剪表列出两个新工具",
+        "task-engine 规范约定 4 的裁剪/保留清单与实现一致"
+      ],
+      "verification": "ai",
+      "verified": true,
+      "verifiedBy": "ai",
+      "verificationNotes": "PLANNING_TRIM 增补 trellis_task_bind/unbind（注释说明防止规划期切到 in_progress 任务绕过只读）；undecided 指令补绑定入口；README/README_EN 工具说明与裁剪表、task-engine 约定 4 均已同步。"
+    },
+    {
+      "id": "tests-and-regression",
+      "title": "补回归测试并跑全量",
+      "status": "completed",
+      "spec": "test/task-binding.test.js 增加绑定/解绑/拒绝用例（含写计数断言），test/readonly.test.js 增加裁剪集断言；跑 node --test 全量。",
+      "acceptance": [
+        "AC1/AC2/AC3/AC4/AC5 均有对应用例",
+        "非法与 completed 场景断言零写盘",
+        "node --test 全量通过（0 fail）"
+      ],
+      "verification": "ai",
+      "verified": true,
+      "verifiedBy": "ai",
+      "verificationNotes": "task-binding 新增 4 例（绑定清 skip、非法/不存在/completed 零写盘、解绑保留平台字段后可 skip、canonical 回退）；readonly 断言扩展到 bind/unbind；node --test 321/321 通过。"
+    }
+  ]
+}

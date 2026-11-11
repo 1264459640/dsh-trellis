@@ -154,8 +154,8 @@ When `enforceReadonlyPlanning: true` is configured, the plugin TRIMS ONLY the sp
 
 | Authorization State | Condition | Trimmed Tools | Description |
 |---|---|---|---|
-| `undecided` | In allowlist, no active task, not skipped | `write` / `edit` + `trellis_task_update` / `trellis_artifact_update` / `trellis_task_archive` / `trellis_ui_update` | Removes code-write and task-write tools to avoid blindly rewriting source; `trellis_task_create` / `trellis_task_skip` and all other tools (including other plugins') are kept |
-| `planning` | Task is in planning stages (`prd`, `design`, `scan`, `report`) | `write` / `edit` + `trellis_task_create` / `trellis_task_skip` / `trellis_task_archive` / `trellis_ui_update` | Removes generic `write` / `edit` tools and task-lifecycle tools; deliverables can only be updated through the artifact tool; `trellis_task_update` / `trellis_artifact_update` and all other tools are kept |
+| `undecided` | In allowlist, no active task, not skipped | `write` / `edit` + `trellis_task_update` / `trellis_artifact_update` / `trellis_task_archive` / `trellis_ui_update` | Removes code-write and task-write tools to avoid blindly rewriting source; `trellis_task_create` / `trellis_task_bind` / `trellis_task_unbind` / `trellis_task_skip` and all other tools (including other plugins') are kept |
+| `planning` | Task is in planning stages (`prd`, `design`, `scan`, `report`) | `write` / `edit` + `trellis_task_create` / `trellis_task_bind` / `trellis_task_unbind` / `trellis_task_skip` / `trellis_task_archive` / `trellis_ui_update` | Removes generic `write` / `edit` tools and task-lifecycle tools; deliverables can only be updated through the artifact tool; `trellis_task_update` / `trellis_artifact_update` and all other tools are kept |
 | `authorized` | Task is in implementation stages (`impl`, `fix`, `apply`) or skipped | None (no trimming) | Restores the full tool surface |
 
 > Note: `trellis_artifact_update` only permits writing whitelisted documentation inside the active task directory (`.trellis/tasks/<slug>/`), preventing path traversal.
@@ -167,7 +167,9 @@ When `enforceReadonlyPlanning: true` is configured, the plugin TRIMS ONLY the sp
 The plugin registers the following specialized tools:
 
 - **`trellis_task_create`**: Creates a new task with initial `task.json`, seeds templates, and binds to the current session.
-- **`trellis_task_update`**: Advances task stages, updates step progress, records verification evidence, or modifies task metadata without changing the current session binding. An explicit `slug` selects only the update target; use the board's activate button to switch tasks.
+- **`trellis_task_bind`**: Binds the current session to an **existing** task (validates the slug, task existence, and status; refuses completed tasks). Binding switches the phase chip and the default target of `trellis_artifact_update`; confirm with the user before switching an active session's task.
+- **`trellis_task_unbind`**: Unbinds the current session from its task (writes `current_task: null`, preserving platform fields) to return to the no-task state, or before calling `trellis_task_skip`.
+- **`trellis_task_update`**: Advances task stages, updates step progress, records verification evidence, or modifies task metadata without changing the current session binding. An explicit `slug` selects only the update target; use the board's activate button or `trellis_task_bind` to switch tasks.
 - **`trellis_artifact_update`**: Safely updates task planning documents (such as `prd.md`, `design.md`, `check.md`), restricted by path and filename whitelists.
 - **`trellis_task_archive`**: Archives a completed task to `.trellis/tasks/archive/YYYY-MM/` and unbinds the session.
 - **`trellis_task_skip`**: Skips the Trellis workflow for the active session upon user approval, unlocking write tools.

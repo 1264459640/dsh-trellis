@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { Context } from '@deepseek-ai/cordis'
 import { Readable } from 'node:stream'
 import plugin from '../lib/index.js'
-import { createTaskRecord, updateTaskRecord, findActiveTaskSlug, unbindTaskPointer } from '../lib/task.js'
+import { createTaskRecord, updateTaskRecord, findActiveTaskSlug, unbindTaskPointer, bindSessionToExistingTask } from '../lib/task.js'
 
 const ROOT = 'F:/binding-repro'
 const OLD = 'issue-10-20-old'
@@ -24,11 +24,13 @@ function gate() {
 
 function memoryFs() {
   const files = new Map()
+  const writes = []
   const fs = {
     sandboxMode: undefined,
     beforeWrite: null,
     afterWrite: null,
     afterRead: null,
+    writes,
     async resolve(p) { return { path: p.replaceAll('\\', '/') } },
     async stat(target) { return files.has(target.path) ? { type: 'file' } : undefined },
     async readText(target) {
@@ -40,6 +42,7 @@ function memoryFs() {
     async writeText(target, text) {
       await fs.beforeWrite?.(target.path)
       files.set(target.path, text)
+      writes.push(target.path)
       await fs.afterWrite?.(target.path, text)
     },
     async listDir(target) {
@@ -268,4 +271,149 @@ test('a captured old summary read cannot repopulate cache after create', { timeo
   await pending
   assert.equal((await summary()).title, NEW)
   assert.equal(await active(fs), NEW)
+})
+
+test('trellis_task_bind attaches an existing task and clears the skip flag', async (t) => {
+  const fs = memoryFs()
+  const { call, summary } = await mount(t, fs)
+  // Task exists but belongs to another session's pointer.
+  await createTaskRecord(fs, ROOT, createArgs(OLD), { sessionId: 'other' })
+  // The live session starts unbound; skip first so the bind must clear the flag.
+  assert.equal((await call('trellis_task_skip')).ok, true)
+
+  const result = await call('trellis_task_bind', { slug: OLD })
+  assert.equal(result.ok, true)
+  assert.equal(result.slug, OLD)
+  assert.equal(result.taskDir, `.trellis/tasks/${OLD}`)
+  assert.equal(result.title, OLD)
+  assert.equal(result.status, 'planning')
+  assert.equal(result.workType, 'issue')
+  assert.equal(result.stage, 'report')
+  assert.equal(result.phase, 'planning')
+  assert.equal(result.sessionFile, `${SESSION}.json`)
+
+  const pointer = JSON.parse(
+    await fs.readText(await fs.resolve(`${ROOT}/.trellis/.runtime/sessions/${SESSION}.json`)),
+  )
+  assert.equal(pointer.current_task, `.trellis/tasks/${OLD}`)
+  assert.equal(pointer.skipped, false)
+  assert.equal(await active(fs), OLD)
+  assert.equal((await summary()).title, OLD)
+
+  // Binding this session must never touch another session's pointer or fall
+  // back to writing the canonical session file.
+  const otherPointer = JSON.parse(
+    await fs.readText(await fs.resolve(`${ROOT}/.trellis/.runtime/sessions/other.json`)),
+  )
+  assert.equal(otherPointer.current_task, `.trellis/tasks/${OLD}`)
+  assert.equal(
+    await fs.stat(await fs.resolve(`${ROOT}/.trellis/.runtime/sessions/dsh-session.json`)),
+    undefined,
+  )
+})
+
+test('trellis_task_bind rejects missing / invalid / completed slugs without writing', async (t) => {
+  const fs = memoryFs()
+  const { call } = await mount(t, fs)
+  await createTaskRecord(fs, ROOT, { ...createArgs('issue-10-21-done'), status: 'completed' }, { sessionId: 'other' })
+  const writesBefore = fs.writes.length
+
+  for (const slug of ['issue-10-21-missing', '..', '.', 'a/b', 'x'.repeat(121)]) {
+    const result = await call('trellis_task_bind', { slug })
+    assert.equal(result.ok, false, `slug ${JSON.stringify(slug)} must be rejected`)
+    assert.equal(typeof result.error, 'string')
+    assert.equal(result.project, ROOT)
+    assert.equal(result.slug, null)
+  }
+  const empty = await call('trellis_task_bind', {})
+  assert.equal(empty.ok, false)
+
+  const done = await call('trellis_task_bind', { slug: 'issue-10-21-done' })
+  assert.equal(done.ok, false)
+  assert.match(done.error, /已完成/)
+
+  // No rejected bind may touch the session pointer (or any other file).
+  assert.equal(fs.writes.length, writesBefore)
+  assert.equal(
+    await fs.stat(await fs.resolve(`${ROOT}/.trellis/.runtime/sessions/${SESSION}.json`)),
+    undefined,
+  )
+})
+
+test('trellis_task_unbind returns to no-task, preserves platform fields, then skip works', async (t) => {
+  const fs = memoryFs()
+  const { call, summary } = await mount(t, fs)
+  assert.equal((await call('trellis_task_create', createArgs(OLD))).ok, true)
+
+  // The host writes platform fields into the same pointer file; unbind keeps them.
+  const pointerPath = `${ROOT}/.trellis/.runtime/sessions/${SESSION}.json`
+  const original = JSON.parse(await fs.readText(await fs.resolve(pointerPath)))
+  await fs.writeText(
+    await fs.resolve(pointerPath),
+    JSON.stringify({ ...original, platform: 'cli', last_seen_at: 't0' }, null, 2),
+  )
+
+  const result = await call('trellis_task_unbind')
+  assert.equal(result.ok, true)
+  assert.equal(result.currentTask, null)
+  assert.equal(result.sessionFile, `${SESSION}.json`)
+
+  const pointer = JSON.parse(await fs.readText(await fs.resolve(pointerPath)))
+  assert.equal(pointer.current_task, null)
+  assert.equal(pointer.platform, 'cli')
+  assert.equal(pointer.last_seen_at, 't0')
+  assert.equal((await summary()).kind, 'no-task')
+  assert.equal(await active(fs), null)
+
+  // The whole point of unbind: skip is rejected while bound, allowed after.
+  assert.equal((await call('trellis_task_skip')).ok, true)
+})
+
+test('binding without a session id falls back to the canonical pointer', async () => {
+  const fs = memoryFs()
+  await createTaskRecord(fs, ROOT, createArgs(OLD), {})
+  const result = await bindSessionToExistingTask(fs, ROOT, undefined, OLD)
+  assert.equal(result.ok, true)
+  assert.equal(result.sessionFile, 'dsh-session.json')
+  const pointer = JSON.parse(
+    await fs.readText(await fs.resolve(`${ROOT}/.trellis/.runtime/sessions/dsh-session.json`)),
+  )
+  assert.equal(pointer.current_task, `.trellis/tasks/${OLD}`)
+})
+
+test('trellis_task_bind rejects a task.json without a legal status', async (t) => {
+  const fs = memoryFs()
+  const { call } = await mount(t, fs)
+  await fs.writeText(
+    await fs.resolve(`${ROOT}/.trellis/tasks/issue-10-21-broken/task.json`),
+    JSON.stringify({ title: 'broken task without status' }),
+  )
+  const writesBefore = fs.writes.length
+  const result = await call('trellis_task_bind', { slug: 'issue-10-21-broken' })
+  assert.equal(result.ok, false)
+  assert.match(result.error, /合法 status/)
+  assert.equal(fs.writes.length, writesBefore)
+})
+
+test('a late bind refresh cannot hide a newer bind', { timeout: 5000 }, async (t) => {
+  const fs = memoryFs()
+  const { call, summary } = await mount(t, fs)
+  await createTaskRecord(fs, ROOT, createArgs(OLD), { sessionId: 'seed-a' })
+  await createTaskRecord(fs, ROOT, createArgs(NEW), { sessionId: 'seed-b' })
+
+  const committed = gate()
+  fs.afterWrite = (p, text) =>
+    p.endsWith(`/sessions/${SESSION}.json`) && JSON.parse(text).current_task === `.trellis/tasks/${OLD}`
+      ? committed.pause()
+      : undefined
+  const pending = call('trellis_task_bind', { slug: OLD })
+  await committed.reached
+  try {
+    assert.equal((await call('trellis_task_bind', { slug: NEW })).ok, true)
+  } finally {
+    committed.release()
+  }
+  assert.equal((await pending).ok, true)
+  assert.equal(await active(fs), NEW)
+  assert.equal((await summary()).title, NEW)
 })
