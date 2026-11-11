@@ -1,6 +1,6 @@
 {
   "title": "新增模型侧任务绑定/解绑工具",
-  "status": "in_progress",
+  "status": "completed",
   "work": {
     "type": "feat",
     "mode": "standard",
