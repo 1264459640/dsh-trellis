@@ -228,7 +228,7 @@ dsh-trellis/
 ├── lib/
 │   ├── index.js            # Plugin entry: registers pre-step hooks, tool filtering, and API routes
 │   ├── task.js             # Task engine: step state machine, verification gates, and audits
-│   ├── skills.js           # Skills provider: provisions standard workflow skills into workspace
+│   ├── skills.js           # Built-in skill provider (ctx.skills, no workspace writes) + legacy-copy migration
 │   ├── breadcrumb.js       # Context builder: extracts focused steps and formats prompts
 │   ├── spec.js             # Spec index: reads the .trellis/doc.json files whitelist or falls back to .trellis/spec
 │   ├── readonly.js         # Authorization logic: undecided / planning / authorized states

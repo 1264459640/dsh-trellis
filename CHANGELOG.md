@@ -12,6 +12,26 @@ dsh-trellis 各版本发布日志汇总，同时作为后续 Release Notes 的**
 
 ---
 
+## v0.6.0 — 2026-11-16
+
+## 功能
+
+- **技能改为内置提供器，不再复制到工作区**：
+  - 15 个 `trellis-*` 技能改由插件的内置技能提供器（`ctx.skills.registerProvider`）直接从包内 `skills/` 读取，正常会话不再向项目 `.agents/skills/` 写入任何技能或模板文件。
+  - 存量项目自愈迁移：检测到旧版写入的 `.agents/skills/.trellis-version` 标记时，自动清理旧版复制的 15 个官方技能目录、共享 `_templates/` 与标记本身（保留用户自定义技能），避免项目内旧副本（rank 200）遮蔽内置技能（bundled rank 600）。
+  - 资源基址指向包内 `skills/` 根，技能正文的 `_templates/...` 相对引用保持可用；不引入新依赖（最小 frontmatter 解析、rank 常量本地定义）。
+
+---
+
+## Features
+
+- **Skills become a built-in provider; no more workspace copying**:
+  - The 15 `trellis-*` skills are now served by the plugin's built-in skill provider (`ctx.skills.registerProvider`) straight from the packaged `skills/` folder; normal turns write no skill or template files into the project's `.agents/skills/`.
+  - Self-healing migration for existing projects: when the legacy `.agents/skills/.trellis-version` marker is present, the old copies (the 15 official skill dirs, the shared `_templates/`, and the marker) are removed automatically (user custom skills preserved), so stale copies (rank 200) cannot shadow the built-in skills (bundled rank 600).
+  - The resource base points at the packaged `skills/` root so the skills' `_templates/...` relative references still resolve; no new dependencies (minimal frontmatter parser, locally-defined rank constant).
+
+---
+
 ## v0.5.1 — 2026-11-03
 
 ## 功能

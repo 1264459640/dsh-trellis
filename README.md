@@ -226,7 +226,7 @@ dsh-trellis/
 ├── lib/
 │   ├── index.js            # 插件入口：注册 pre-step 钩子、运行时工具过滤与 API 路由
 │   ├── task.js             # 任务执行逻辑：步骤流转、验证门禁检查与状态校验
-│   ├── skills.js           # 技能供给：向项目注入 standard 工作流技能与产物模板
+│   ├── skills.js           # 内置技能提供器：经 ctx.skills 直接提供技能（不写工作区）并迁移旧副本
 │   ├── breadcrumb.js       # 上下文提示：提取焦点步骤与构建面包屑
 │   ├── readonly.js         # 只读策略：推导 undecided / planning / authorized 授权状态
 │   ├── spec.js             # 规范索引：读取 .trellis/doc.json files 白名单或兼容扫描 .trellis/spec

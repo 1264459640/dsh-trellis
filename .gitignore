@@ -3,7 +3,7 @@ node_modules/
 *.log
 .DS_Store
 
-# Runtime-provisioned & transient artifacts (reproduced from the package on session start)
+# Runtime-provisioned & transient artifacts (skills are built into the plugin now; legacy copies are migrated away)
 .agents/
 .trellis/templates/
 .trellis/.runtime/sessions/session-*.json
