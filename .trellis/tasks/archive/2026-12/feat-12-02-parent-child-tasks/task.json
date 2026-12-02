@@ -1,0 +1,107 @@
+{
+  "title": "增强父子任务支持（解析器识别 + UI 链式折叠）",
+  "status": "completed",
+  "work": {
+    "type": "feat",
+    "mode": "standard",
+    "stage": "check",
+    "execution_lane": "standard"
+  },
+  "description": "分两部分增强父子任务支持：1) 任务文件增加字段（或其他方式），使解析器能够识别父子关系；2) UI 提供跳转和链式样式，并支持折叠。需要在 prd/design 中明确数据层方案与 UI 交互方案后再进入实现。",
+  "steps": [
+    {
+      "id": "S1",
+      "title": "数据层：parentSlug 写入与校验",
+      "status": "completed",
+      "spec": "validateCreateArgs/validateUpdateArgs 校验 parentSlug（slug 正则 + 拒 . / .. + 拒空）；buildTaskJson/createTaskRecord/updateTaskRecord 全链路写入；readTask 缺失/异常 null 兜底；两处 d.ts 同步字段",
+      "acceptance": [
+        "task.json 可写入/更新/清除 parentSlug，值为字符串或 null",
+        "旧任务读取正常，下发 parentSlug=null（非 undefined）",
+        "非法 slug（. / .. / 非字符集）被拒",
+        "两处 d.ts 同步且 tsc 通过"
+      ],
+      "verification": "ai",
+      "verified": true,
+      "verifiedBy": "ai",
+      "verificationNotes": "node --test test/index.test.js 38/38 全绿（含 parentSlug 有/无字段两路径、更新/清除、非法 slug . / .. / 非字符集拒绝、旧任务 null 兜底）；两处 d.ts 已同步，tsc -p claude-trellis/mod/trellis-board 退出码 0。"
+    },
+    {
+      "id": "S2",
+      "title": "解析器：board 规范化非法父子关系",
+      "status": "completed",
+      "spec": "buildBoard 内新增规范化 pass：自引用 / 父不存在 / 父归档不可见 / 沿 parent 链成环 → parentSlug=null；UI 只消费干净数据",
+      "acceptance": [
+        "自引用、环、悬空引用降级为独立任务",
+        "不报错、不丢卡、不无限递归",
+        "合法父子关系原样下发"
+      ],
+      "verification": "ai",
+      "verified": true,
+      "verifiedBy": "ai",
+      "verificationNotes": "test/index.test.js 用例验证：自引用/悬空/成环降级为 null 且输入对象不变；归档父链接按 PRD D2 保留（normalizeParentLinks 去掉 archived→null，buildBoard 端到端断言父子同在 board.tasks、子 parentSlug 仍指归档父）。10 套件 187/187 全绿。"
+    },
+    {
+      "id": "S3",
+      "title": "状态级联真写回",
+      "status": "completed",
+      "spec": "lib/index.js trellis_task_update 成功后调 cascadeParentStatus：聚合兄弟状态，任一 in_progress→父 status=in_progress 且 stage 推进到 TRACKS[type].in_progress；全 completed→父 status=completed 且按 workType 重写完成态 steps；归档父跳过；内部直写不跑 git 门禁；写后刷新 summary/chip 缓存",
+      "acceptance": [
+        "子转 in_progress→父 status+stage 推进且过 stage 一致性门禁",
+        "子全 completed→父 completed 且 steps 完成态、checkStepsCompletion 通过",
+        "归档父级联跳过",
+        "写回只在 trellis_task_update 后触发，buildBoard 纯读无写副作用",
+        "写回后相关缓存刷新"
+      ],
+      "verification": "ai",
+      "verified": true,
+      "verifiedBy": "ai",
+      "verificationNotes": "test/index.test.js 真断言用例：子 in_progress→父 status+stage 推进；子全 completed→父 completed + steps 完成态、checkStepsCompletion 通过；归档父跳过；buildBoard 纯读；写后缓存刷新；父已 completed 后再次 update 不重写 steps（changed=false 纯读）。38/38 全绿。"
+    },
+    {
+      "id": "S4",
+      "title": "UI：父子链式树 + 折叠（浮层 + 大看板）",
+      "status": "completed",
+      "spec": "按 parentSlug 建 children 索引与有序展示序列，子嵌入父所在分组、相对父缩进 + 竖线连接线；collapsed Set 默认含所有有子的父；搜索强制展开点击早退；点行既有 onSelect 定位；隐藏子不进键盘导航；TW_CSS 交互态 + zh/en 文案",
+      "acceptance": [
+        "两视图子随父显示、缩进 + 连接线、父子相邻",
+        "子默认折叠，点父展开/收起，按父 slug 分键多父独立",
+        "折叠 aria 契约齐全，搜索早退，隐藏子不进键盘导航",
+        "明暗主题对比度 ≥4.5:1，无彩色徽章，zh/en 齐全"
+      ],
+      "verification": "ai",
+      "verified": true,
+      "verifiedBy": "ai",
+      "verificationNotes": "test/client-theme.test.js 46/46 全绿：两视图子随父/缩进/连接线、层级标签、三层链去重（C 只渲染一次、ArrowDown 顺序、aria-activedescendant）、默认折叠、展开/再收起、role=group + aria-controls、搜索强制展开早退、折叠子不进键盘导航、无嵌套按钮、明暗对比度≥4.5。4 回归套件 43/43 全绿。"
+    },
+    {
+      "id": "S5",
+      "title": "测试与回归",
+      "status": "completed",
+      "spec": "test/index.test.js 覆盖 S1-S3；test/client-theme.test.js 覆盖 S4 结构与对比度；回归 client.test.js / client-polish.test.js / client-portal.test.js / client-chip-refresh.test.js；tsc 编译；npm test 全量",
+      "acceptance": [
+        "全部自动化测试通过，无回归",
+        "tsc 通过",
+        "测试验证业务不变量而非仅流程跑通"
+      ],
+      "verification": "ai",
+      "verified": true,
+      "verifiedBy": "ai",
+      "verificationNotes": "10 个定向套件（index/board/client-theme/client/client-polish/client-portal/client-chip-refresh/mount/task-binding/native-steps）合计 187/187 通过；tsc -p claude-trellis/mod/trellis-board 退出码 0；git diff --check 干净（仅既有 LF→CRLF 警告）。npm test 全量因无关 qoder-trellis/test/package.test.js 子进程挂起已 kill，以定向套件为准。测试验证业务不变量（级联状态/steps、树去重、折叠 aria、对比度）非仅流程。"
+    },
+    {
+      "id": "S6",
+      "title": "GUI 人工验收",
+      "status": "completed",
+      "spec": "真实 Web GUI 确认两视图树形缩进、默认折叠、点行定位、级联写回后父状态与看板一致、明暗主题对比度",
+      "acceptance": [
+        "两视图视觉符合预期",
+        "级联写回真实生效且看板刷新一致",
+        "用户确认通过"
+      ],
+      "verification": "human",
+      "verified": true,
+      "verifiedBy": "human",
+      "verificationNotes": "用户在真实 Web GUI 逐项确认通过：两视图（浮层 + 大看板）树形缩进与折叠 pill 样式、默认折叠逐层展开、点行定位、级联写回后父状态与看板一致、明暗主题对比度。期间据反馈把大看板折叠控件改为与父行同水平位的紧凑 pill、父/子标签改为中性 pill，10 套件 192/192、tsc、diff-check 全绿。"
+    }
+  ]
+}
