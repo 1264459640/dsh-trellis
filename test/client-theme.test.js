@@ -382,3 +382,304 @@ test('expanded board details show the full step checklist for the selection', ()
   assert.ok(aside)
   for (const s of ['Completed step', 'Current step', 'Pending step']) assert.ok(texts(aside).includes(s))
 })
+
+// ---- Parent-child tasks (S4) ---------------------------------------------
+const pcTasks = () => {
+  const [feat, issue, refactor] = tasks
+  return [
+    { ...feat, slug: 'pc-parent', title: 'Parent task', parentSlug: null, status: 'in_progress', phase: 'in_progress', archived: false },
+    { ...issue, slug: 'pc-child-plan', title: 'Child planning task', parentSlug: 'pc-parent', status: 'planning', phase: 'planning', archived: false },
+    { ...refactor, slug: 'pc-child-done', title: 'Child done task', parentSlug: 'pc-parent', status: 'completed', phase: 'completed', archived: true },
+  ]
+}
+const pcProps = (t, extras = {}) => Object.assign({
+  board: { tasks: pcTasks(), currentTask: null },
+  t,
+  selected: null,
+  filter: 'all',
+  busy: false,
+  stepsOpen: false,
+  onSelect() {},
+  onActivate() {},
+  onDeactivate() {},
+  onFilterChange() {},
+  onClose() {},
+  onToggleSteps() {},
+}, extras)
+const pcSets = (state) => {
+  const sets = []
+  let i = 0
+  const c = loadClient(undefined, { react: {
+    useState: (init) => {
+      const idx = i++
+      return [state[idx] === undefined ? init : state[idx], (v) => sets.push([idx, v])]
+    },
+  } })
+  return { c, sets, t: (key) => c.zh[key] || key }
+}
+const pcModal = ({ state = {}, ...props } = {}) => {
+  const h = pcSets(state)
+  return { ...h, tree: h.c.KanbanExpandedModal(pcProps(h.t, props)) }
+}
+const pcBoard = ({ state = {}, ...props } = {}) => {
+  const h = pcSets(state)
+  return { ...h, tree: h.c.KanbanBoard(pcProps(h.t, props)) }
+}
+const tableRows = (tree) => flat(tree).filter((n) => n.props && /tw-tr/.test(n.props.className || ''))
+const toggleFor = (tree, slug) => flat(tree).find((n) => n.props && n.props['data-child-toggle'] === slug)
+const chainOf = (node) => flat(node).filter((n) => n.props && /tw-chain-link/.test(n.props.className || ''))
+const slugsOf = (rows) => rows.map((n) => n.props['data-slug'])
+
+test('expanded board: children follow their parent, whatever their own phase', () => {
+  const { tree, t } = pcModal({ state: { 2: new Set(), 1: true } })
+  const rows = tableRows(tree)
+  assert.deepEqual(slugsOf(rows), ['pc-parent', 'pc-child-plan', 'pc-child-done'])
+  const [parent, child] = rows
+  assert.ok(texts(parent).includes(t('parentTag')))
+  assert.ok(texts(child).includes(t('childTag')))
+  assert.notEqual(child.props.style.padding, parent.props.style.padding, 'child row is indented')
+  const link = chainOf(child)[0]
+  assert.ok(link, 'child row carries a chain connector')
+  assert.equal(link.props.style.borderLeft, '1px solid ' + client.TB.color.borderStrong)
+  assert.equal(chainOf(parent).length, 0, 'top-level rows have no connector')
+})
+
+test('expanded board: a parent moving to archive carries its children with it', () => {
+  const archived = pcTasks().concat([
+    { ...tasks[0], slug: 'pc-archive', title: 'Archived parent', parentSlug: null, status: 'completed', phase: 'completed', archived: true },
+    { ...tasks[1], slug: 'pc-archive-child', title: 'Archived child', parentSlug: 'pc-archive', status: 'in_progress', phase: 'in_progress', archived: false },
+  ])
+  const { c, t } = pcSets({ 1: true, 2: new Set() })
+  const tree = c.KanbanExpandedModal(pcProps(t, { board: { tasks: archived, currentTask: null } }))
+  const group = flat(tree).find((n) => n.props && n.props['data-group'] === 'done')
+  assert.ok(group, 'archive group is rendered when expanded')
+  assert.ok(texts(group).includes('Archived parent'))
+  assert.ok(texts(group).includes('Archived child'))
+  assert.deepEqual(slugsOf(tableRows(group)), ['pc-archive', 'pc-archive-child'])
+})
+
+test('parents with children are folded by default in both board views', () => {
+  const modal = pcModal()
+  assert.deepEqual(slugsOf(tableRows(modal.tree)), ['pc-parent'])
+  const toggle = toggleFor(modal.tree, 'pc-parent')
+  assert.ok(toggle)
+  assert.equal(toggle.props['aria-expanded'], false)
+  assert.equal(toggle.props['aria-controls'], undefined)
+  assert.ok(texts(toggle).includes(zh.childrenCount.replace('{n}', '2')))
+  const popover = pcBoard()
+  const rows = flat(popover.tree).filter((n) => n.type === 'div' && n.props.role === 'listitem')
+  assert.deepEqual(slugsOf(rows), ['pc-parent'])
+  assert.ok(toggleFor(popover.tree, 'pc-parent'), 'popover parent also has its own fold control')
+})
+
+test('a parent fold toggles open and then closed again', () => {
+  const closed = pcModal()
+  toggleFor(closed.tree, 'pc-parent').props.onClick()
+  assert.equal(closed.sets.length, 1)
+  assert.equal(closed.sets[0][0], 2, 'fold state lives in its own useState slot')
+  assert.deepEqual([...closed.sets[0][1]], [], 'clicking removes the parent from collapsed')
+  const open = pcModal({ state: { 2: closed.sets[0][1] } })
+  const toggle = toggleFor(open.tree, 'pc-parent')
+  assert.equal(toggle.props['aria-expanded'], true)
+  assert.equal(toggle.props['aria-controls'], 'trellis-kanban-children-pc-parent')
+  const body = flat(open.tree).find((n) => n.props && n.props.id === 'trellis-kanban-children-pc-parent')
+  assert.ok(body && body.props.role === 'group')
+  assert.deepEqual(slugsOf(tableRows(body)), ['pc-child-plan', 'pc-child-done'])
+  toggle.props.onClick()
+  assert.deepEqual([...open.sets[0][1]], ['pc-parent'], 'a second click folds the parent again')
+})
+
+test('search force-expands children, and clicking a fold cannot flip memory', () => {
+  const { tree, sets } = pcModal({ state: { 0: 'pc' } })
+  assert.deepEqual(slugsOf(tableRows(tree)), ['pc-parent', 'pc-child-plan', 'pc-child-done'])
+  const toggle = toggleFor(tree, 'pc-parent')
+  assert.equal(toggle.props['aria-expanded'], true)
+  toggle.props.onClick()
+  assert.deepEqual(sets, [], 'no in-memory fold is recorded while searching')
+})
+
+test('folded children are not part of keyboard navigation', () => {
+  const picks = []
+  const scrolled = []
+  const folded = pcModal({ selected: 'pc-child-plan', onSelect: (slug) => picks.push(slug) })
+  const list = flat(folded.tree).find((n) => n.props && n.props.role === 'list' && typeof n.props.onKeyDown === 'function')
+  assert.equal(list.props['aria-activedescendant'], undefined)
+  list.props.onKeyDown({
+    key: 'ArrowDown',
+    preventDefault() {},
+    currentTarget: { querySelector: (sel) => ({ scrollIntoView: (o) => scrolled.push([sel, o]) }) },
+  })
+  assert.deepEqual(picks, ['pc-parent'], 'navigation skips the folded child')
+  assert.deepEqual(JSON.parse(JSON.stringify(scrolled)), JSON.parse(JSON.stringify([['[data-slug="pc-parent"]', { block: 'nearest' }]])))
+  const open = pcModal({ state: { 2: new Set() }, selected: 'pc-child-plan' })
+  const openList = flat(open.tree).find((n) => n.props && n.props.role === 'list' && typeof n.props.onKeyDown === 'function')
+  assert.equal(openList.props['aria-activedescendant'], 'trellis-kanban-row-pc-child-plan')
+})
+
+test('popover children follow the parent with a connector and no nested buttons', () => {
+  const { tree, t } = pcBoard({ state: { 0: new Set() } })
+  const rows = flat(tree).filter((n) => n.type === 'div' && n.props.role === 'listitem')
+  assert.deepEqual(slugsOf(rows), ['pc-parent', 'pc-child-plan'])
+  const link = chainOf(rows[1])[0]
+  assert.ok(link, 'popover child row carries a connector')
+  assert.equal(link.props.style.borderLeft, '1px solid ' + client.TB.color.borderStrong)
+  assert.ok(texts(rows[0]).includes(t('parentTag')))
+  assert.ok(texts(rows[1]).includes(t('childTag')))
+  const group = flat(tree).find((n) => n.props && n.props.id === 'trellis-kanban-children-pc-parent')
+  assert.ok(group && group.props.role === 'group')
+  for (const row of rows) {
+    for (const b of buttons(row)) assert.equal(buttons(b).length, 1, 'fold and play controls stay siblings')
+  }
+})
+
+test('parent-child tags are readable in light and dark themes', () => {
+  const { tree } = pcModal({ state: { 2: new Set() } })
+  for (const [mode, palette] of [['light', palettes.light], ['dark', palettes.dark]]) {
+    const base = color(palette['--dsw-alias-bg-base'] || '#ffffff', palette)
+    const foreground = color(palette['--dsw-alias-label-primary'] || '#0f172a', palette)
+    const wanted = [zh.parentTag, zh.childTag, zh.childrenCount.replace('{n}', '2')]
+    const entries = textColors(tree, palette, base, foreground).filter(({ text }) => wanted.includes(text))
+    assert.ok(entries.length >= 3, mode + ' covers every parent/child tag')
+    for (const { text, foreground: fg, background } of entries) {
+      assert.ok(contrast(fg, background) >= 4.5, mode + ' ' + text + ' is readable')
+    }
+  }
+})
+
+test('fold control is a compact neutral pill beside the row, never inside it', () => {
+  const { tree } = pcModal()
+  const toggle = toggleFor(tree, 'pc-parent')
+  assert.ok(toggle, 'real button keeps the fold contract')
+  assert.match(toggle.props.className, /tw-chain-pill/)
+  assert.equal(toggle.props.style.borderRadius, client.TB.R.pill)
+  assert.equal(toggle.props.style.background, client.TB.color.well)
+  assert.equal(toggle.props.style.color, client.TB.color.textSecondary)
+  assert.equal(toggle.props['aria-expanded'], false)
+  assert.ok(texts(toggle).includes(zh.childrenCount.replace('{n}', '2')))
+  assert.equal(buttons(toggle).length, 1, 'fold control is a button with no nested button')
+  const parentRow = tableRows(tree)[0]
+  assert.ok(!flat(parentRow).includes(toggle), 'toggle is a sibling of the row button')
+  const line = flat(tree).find((n) => n.props && /tw-chain-row/.test(n.props.className || '') && flat(n).includes(toggle))
+  assert.ok(line, 'row and toggle share one horizontal band')
+  assert.ok(flat(line).includes(parentRow), 'the row button lives in the same band')
+})
+
+test('parent and child relation tags are neutral pills in both views', () => {
+  const modal = pcModal({ state: { 2: new Set() } })
+  const popover = pcBoard({ state: { 0: new Set() } })
+  for (const tree of [modal.tree, popover.tree]) {
+    const pills = flat(tree).filter((n) => {
+      const s = (n.props && n.props.style) || {}
+      return s.borderRadius === client.TB.R.pill &&
+        texts(n).some((text) => text === zh.parentTag || text === zh.childTag)
+    })
+    assert.ok(pills.length >= 2, 'parent and child tags are pill-shaped')
+    for (const pill of pills) {
+      assert.equal(pill.props.style.background, client.TB.color.well)
+      assert.equal(pill.props.style.color, client.TB.color.textSecondary)
+      assert.equal(pill.props.style.border, '1px solid ' + client.TB.color.border)
+    }
+  }
+})
+
+// Three-level chains: each fold owns only its direct children. A full
+// pre-order subtree here used to duplicate grandchildren and desync arrow
+// navigation from what is on screen.
+const pc3Tasks = () => {
+  const [feat, issue, refactor] = tasks
+  return [
+    { ...feat, slug: 'pc3-a', title: 'Three level A', parentSlug: null, status: 'in_progress', phase: 'in_progress' },
+    { ...issue, slug: 'pc3-b', title: 'Three level B', parentSlug: 'pc3-a', status: 'in_progress', phase: 'in_progress' },
+    { ...refactor, slug: 'pc3-c', title: 'Three level C', parentSlug: 'pc3-b', status: 'planning', phase: 'planning' },
+  ]
+}
+const pc3Board = () => ({ tasks: pc3Tasks(), currentTask: null })
+test('expanded board renders a three-level chain once, with matching depth and navigation', () => {
+  const open = pcModal({ state: { 2: new Set() }, board: pc3Board(), selected: 'pc3-c' })
+  const rows = tableRows(open.tree)
+  assert.deepEqual(slugsOf(rows), ['pc3-a', 'pc3-b', 'pc3-c'], 'no duplicated grandchild')
+  assert.deepEqual(rows.map((r) => r.props.style.padding), [
+    '8px 10px 8px 10px', '8px 10px 8px 24px', '8px 10px 8px 38px',
+  ], 'depth increases one level at a time')
+  assert.equal(flat(open.tree).filter((n) => n.props && /tw-chain-link/.test(n.props.className || '')).length, 2)
+  const list = flat(open.tree).find((n) => n.props && n.props.role === 'list' && typeof n.props.onKeyDown === 'function')
+  assert.equal(list.props['aria-activedescendant'], 'trellis-kanban-row-pc3-c')
+  const picks = []
+  const spied = pcModal({ state: { 2: new Set() }, board: pc3Board(), selected: 'pc3-b', onSelect: (slug) => picks.push(slug) })
+  const spiedList = flat(spied.tree).find((n) => n.props && n.props.role === 'list' && typeof n.props.onKeyDown === 'function')
+  spiedList.props.onKeyDown({ key: 'ArrowDown', preventDefault() {}, currentTarget: { querySelector: () => ({ scrollIntoView() {} }) } })
+  assert.deepEqual(picks, ['pc3-c'], 'arrow sequence follows the rendered order')
+
+  const foldedB = pcModal({ state: { 2: new Set(['pc3-b']) }, board: pc3Board(), selected: 'pc3-c' })
+  assert.deepEqual(slugsOf(tableRows(foldedB.tree)), ['pc3-a', 'pc3-b'], 'C is hidden while B is folded')
+  const foldedList = flat(foldedB.tree).find((n) => n.props && n.props.role === 'list' && typeof n.props.onKeyDown === 'function')
+  assert.equal(foldedList.props['aria-activedescendant'], undefined)
+  const foldedPicks = []
+  const foldedSpied = pcModal({
+    state: { 2: new Set(['pc3-b']) }, board: pc3Board(), selected: 'pc3-a',
+    onSelect: (slug) => foldedPicks.push(slug),
+  })
+  const foldedSpiedList = flat(foldedSpied.tree).find((n) => n.props && n.props.role === 'list' && typeof n.props.onKeyDown === 'function')
+  foldedSpiedList.props.onKeyDown({ key: 'ArrowDown', preventDefault() {}, currentTarget: { querySelector: () => ({ scrollIntoView() {} }) } })
+  assert.deepEqual(foldedPicks, ['pc3-b'], 'arrow stays on the visible rows')
+})
+
+test('popover renders a three-level chain once, with matching indent and navigation', () => {
+  const open = pcBoard({ state: { 0: new Set() }, board: pc3Board(), selected: 'pc3-b' })
+  const rows = flat(open.tree).filter((n) => n.type === 'div' && n.props.role === 'listitem')
+  assert.deepEqual(slugsOf(rows), ['pc3-a', 'pc3-b', 'pc3-c'], 'no duplicated grandchild')
+  assert.deepEqual(rows.slice(1).map((r) => chainOf(r)[0].props.style.marginLeft), [6, 18], 'indent grows per level')
+  assert.equal(flat(open.tree).filter((n) => n.props && /tw-chain-link/.test(n.props.className || '')).length, 2)
+  const list = flat(open.tree).find((n) => n.props && n.props.role === 'list' && typeof n.props.onKeyDown === 'function')
+  const picks = []
+  const spied = pcBoard({ state: { 0: new Set() }, board: pc3Board(), selected: 'pc3-b', onSelect: (slug) => picks.push(slug) })
+  const spiedList = flat(spied.tree).find((n) => n.props && n.props.role === 'list' && typeof n.props.onKeyDown === 'function')
+  spiedList.props.onKeyDown({ key: 'ArrowDown', preventDefault() {}, currentTarget: { querySelector: () => ({ scrollIntoView() {} }) } })
+  assert.deepEqual(picks, ['pc3-c'], 'arrow sequence follows the rendered order')
+
+  const foldedB = pcBoard({ state: { 0: new Set(['pc3-b']) }, board: pc3Board(), selected: 'pc3-c' })
+  const foldedRows = flat(foldedB.tree).filter((n) => n.type === 'div' && n.props.role === 'listitem')
+  assert.deepEqual(slugsOf(foldedRows), ['pc3-a', 'pc3-b'], 'C is hidden while B is folded')
+})
+
+// D4: the initial fold set is seeded from every task that has direct children,
+// not only roots. An intermediate parent must not start expanded just because
+// it is not a root. These cases deliberately pass NO explicit Set override on
+// the first render so the seed itself is exercised (scripted useState returns
+// its eager init when no override is supplied).
+test('default seed folds intermediate parents in the expanded board', () => {
+  const initial = pcModal({ board: pc3Board() })
+  assert.deepEqual(slugsOf(tableRows(initial.tree)), ['pc3-a'], 'only A is visible while both A and B are seeded folded')
+
+  toggleFor(initial.tree, 'pc3-a').props.onClick()
+  assert.equal(initial.sets.length, 1)
+  assert.equal(initial.sets[0][0], 2)
+  const bFolded = pcModal({ state: { 2: initial.sets[0][1] }, board: pc3Board() })
+  assert.deepEqual(slugsOf(tableRows(bFolded.tree)), ['pc3-a', 'pc3-b'], 'B stays folded after A opens')
+
+  toggleFor(bFolded.tree, 'pc3-b').props.onClick()
+  const allOpen = pcModal({ state: { 2: bFolded.sets[0][1] }, board: pc3Board() })
+  assert.deepEqual(slugsOf(tableRows(allOpen.tree)), ['pc3-a', 'pc3-b', 'pc3-c'], 'C only appears after B opens')
+
+  toggleFor(allOpen.tree, 'pc3-b').props.onClick()
+  const bRefolded = pcModal({ state: { 2: allOpen.sets[0][1] }, board: pc3Board() })
+  assert.deepEqual(slugsOf(tableRows(bRefolded.tree)), ['pc3-a', 'pc3-b'], 'folding B hides C again')
+})
+
+test('default seed folds intermediate parents in the popover board', () => {
+  const rowsOf = (tree) => flat(tree).filter((n) => n.type === 'div' && n.props.role === 'listitem')
+  const initial = pcBoard({ board: pc3Board() })
+  assert.deepEqual(slugsOf(rowsOf(initial.tree)), ['pc3-a'], 'only A is visible with the default seed')
+
+  toggleFor(initial.tree, 'pc3-a').props.onClick()
+  const bFolded = pcBoard({ state: { 0: initial.sets[0][1] }, board: pc3Board() })
+  assert.deepEqual(slugsOf(rowsOf(bFolded.tree)), ['pc3-a', 'pc3-b'], 'B stays folded after A opens')
+
+  toggleFor(bFolded.tree, 'pc3-b').props.onClick()
+  const allOpen = pcBoard({ state: { 0: bFolded.sets[0][1] }, board: pc3Board() })
+  assert.deepEqual(slugsOf(rowsOf(allOpen.tree)), ['pc3-a', 'pc3-b', 'pc3-c'], 'C only appears after B opens')
+
+  toggleFor(allOpen.tree, 'pc3-b').props.onClick()
+  const bRefolded = pcBoard({ state: { 0: allOpen.sets[0][1] }, board: pc3Board() })
+  assert.deepEqual(slugsOf(rowsOf(bRefolded.tree)), ['pc3-a', 'pc3-b'], 'folding B hides C again')
+})

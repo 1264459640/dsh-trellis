@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { validateArgs } from '@deepseek-ai/dsh-tools'
 import {
   mkdtempSync,
   mkdirSync,
@@ -21,6 +22,7 @@ import {
   TRACKS,
   activeTaskForSession,
   activeTaskPointer,
+  stagePhase,
 } from '../lib/state.js'
 import { isTrustedApiRequest } from '../lib/trust.js'
 import {
@@ -51,10 +53,14 @@ import {
   updateTaskRecord,
   findActiveTaskSlug,
   CANONICAL_SESSION_FILE,
+  checkStepsCompletion,
+  validateParentSlug,
+  cascadeParentStatus,
 } from '../lib/task.js'
 import {
   buildBoard,
   readTask,
+  normalizeParentLinks,
   invalidateArchiveBucket,
   clearArchiveCache,
 } from '../lib/board.js'
@@ -842,4 +848,366 @@ test('modified_files tool descriptions clarify call-time credential (NOT persist
   assert.ok(matches.length >= 2, `expected >=2 occurrences of NOT persisted, got ${matches.length}`)
   // The output schema for both tools must expose gitCheck.
   assert.ok((source.match(/gitCheck:/g) || []).length >= 2, 'expected gitCheck in both tool output schemas')
+})
+
+// ---------------------------------------------------------------------------
+// Parent-child support (S1 field, S2 normalization, S3 status cascade)
+// ---------------------------------------------------------------------------
+
+test('validateParentSlug accepts absent/null and valid slugs, rejects . / .. / empty / off-charset', () => {
+  assert.deepEqual(validateParentSlug(undefined), { ok: true, parentSlug: null })
+  assert.deepEqual(validateParentSlug(null), { ok: true, parentSlug: null })
+  assert.deepEqual(validateParentSlug('  feat-08-18-parent  '), { ok: true, parentSlug: 'feat-08-18-parent' })
+  for (const bad of ['', '   ', '.', '..', '../escape', 'a/b', 'a\\b', 123, {}, true]) {
+    assert.equal(validateParentSlug(bad).ok, false, `should reject ${String(bad)}`)
+  }
+})
+
+test('parentSlug writes through create/update, clears with null, and rejects illegal values', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'trellis-parentslug-'))
+  const childSlug = 'feat-08-18-child'
+  const childJsonPath = path.join(root, '.trellis', 'tasks', childSlug, 'task.json')
+  try {
+    const fs = mockFs(root)
+
+    const vCreate = validateCreateArgs({ workType: 'feat', title: 'Child', parentSlug: 'feat-08-18-parent' })
+    assert.equal(vCreate.ok, true)
+    assert.equal(vCreate.args.parentSlug, 'feat-08-18-parent')
+    assert.equal(validateCreateArgs({ workType: 'feat', title: 'Child', parentSlug: '..' }).ok, false)
+
+    const created = await createTaskRecord(fs, root, { ...vCreate.args, slug: childSlug })
+    assert.equal(created.ok, true)
+    assert.equal(created.taskJson.parentSlug, 'feat-08-18-parent')
+    assert.equal(JSON.parse(readFileSync(childJsonPath, 'utf8')).parentSlug, 'feat-08-18-parent')
+
+    // An unrelated field update must preserve the parent link.
+    const kept = await updateTaskRecord(fs, root, { slug: childSlug, title: 'Child v2' })
+    assert.equal(kept.ok, true)
+    assert.equal(kept.taskJson.parentSlug, 'feat-08-18-parent')
+
+    // Explicit null clears it (key is removed — absence is equivalent to null).
+    const vUpdate = validateUpdateArgs({ slug: childSlug, parentSlug: null })
+    assert.equal(vUpdate.ok, true)
+    assert.equal(vUpdate.args.parentSlug, null)
+    const cleared = await updateTaskRecord(fs, root, vUpdate.args)
+    assert.equal(cleared.ok, true)
+    assert.equal(Object.hasOwn(JSON.parse(readFileSync(childJsonPath, 'utf8')), 'parentSlug'), false)
+
+    for (const bad of ['', '.', '..', '../escape', 'a/b', 42]) {
+      assert.equal(validateUpdateArgs({ slug: childSlug, parentSlug: bad }).ok, false, `should reject ${String(bad)}`)
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('readTask always emits parentSlug: null for legacy and malformed values', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'trellis-readtask-parent-'))
+  try {
+    const fs = mockFs(root)
+    const mk = (slug, extra) => {
+      const dir = path.join(root, '.trellis', 'tasks', slug)
+      mkdirSync(dir, { recursive: true })
+      writeFileSync(
+        path.join(dir, 'task.json'),
+        JSON.stringify({ title: slug, status: 'planning', work: { type: 'feat', stage: 'prd' }, ...extra }),
+      )
+      return { name: slug, target: { targetKey: dir } }
+    }
+    const withParent = await readTask(fs, mk('feat-08-18-with', { parentSlug: 'feat-08-18-root' }), { month: null, archived: false })
+    assert.equal(withParent.parentSlug, 'feat-08-18-root')
+    const legacy = await readTask(fs, mk('feat-08-18-legacy', {}), { month: null, archived: false })
+    assert.equal(legacy.parentSlug, null)
+    const malformed = await readTask(fs, mk('feat-08-18-malformed', { parentSlug: 123 }), { month: null, archived: false })
+    assert.equal(malformed.parentSlug, null)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('normalizeParentLinks downgrades self / dangling / cycle but keeps archived parent links', () => {
+  const tasks = [
+    { slug: 'root', parentSlug: null, archived: false },
+    { slug: 'child-ok', parentSlug: 'root', archived: false },
+    { slug: 'self', parentSlug: 'self', archived: false },
+    { slug: 'dangling', parentSlug: 'missing-parent', archived: false },
+    { slug: 'archived-parent', parentSlug: 'root', archived: true },
+    { slug: 'child-of-archived', parentSlug: 'archived-parent', archived: false },
+    { slug: 'cycle-a', parentSlug: 'cycle-b', archived: false },
+    { slug: 'cycle-b', parentSlug: 'cycle-a', archived: false },
+    { slug: 'child-of-cycle', parentSlug: 'cycle-a', archived: false },
+  ]
+  const by = Object.fromEntries(normalizeParentLinks(tasks).map((t) => [t.slug, t]))
+  assert.equal(by['child-ok'].parentSlug, 'root', 'legal relation passes through unchanged')
+  assert.equal(by['root'].parentSlug, null)
+  assert.equal(by['self'].parentSlug, null)
+  assert.equal(by['dangling'].parentSlug, null)
+  // PRD D2: archived parent stays linked (parent is still in bySlug), so the
+  // child follows the parent into the archive group instead of being cut loose.
+  assert.equal(by['child-of-archived'].parentSlug, 'archived-parent')
+  assert.equal(by['archived-parent'].parentSlug, 'root')
+  assert.equal(by['cycle-a'].parentSlug, null)
+  assert.equal(by['cycle-b'].parentSlug, null)
+  assert.equal(by['child-of-cycle'].parentSlug, null)
+  assert.equal(tasks[5].parentSlug, 'archived-parent', 'input cache records must not be mutated')
+})
+
+test('buildBoard keeps an archived parent link so the child follows its parent group', async () => {
+  clearArchiveCache()
+  const root = mkdtempSync(path.join(tmpdir(), 'trellis-board-archived-parent-'))
+  const parentSlug = 'feat-08-18-archived-parent'
+  const childSlug = 'feat-08-18-archived-child'
+  try {
+    const fs = mockFs(root)
+    const archivedDir = path.join(root, '.trellis', 'tasks', 'archive', '2025-08', parentSlug)
+    mkdirSync(archivedDir, { recursive: true })
+    writeFileSync(
+      path.join(archivedDir, 'task.json'),
+      JSON.stringify({ title: 'Archived parent', status: 'completed', work: { type: 'feat', stage: 'finish' } }),
+    )
+    const childDir = path.join(root, '.trellis', 'tasks', childSlug)
+    mkdirSync(childDir, { recursive: true })
+    writeFileSync(
+      path.join(childDir, 'task.json'),
+      JSON.stringify({ title: 'Child', status: 'in_progress', work: { type: 'feat', stage: 'impl' }, parentSlug }),
+    )
+
+    const board = await buildBoard(fs, root, undefined)
+    assert.equal(board.tasks.length, 2, 'both parent and child must be present')
+    const by = Object.fromEntries(board.tasks.map((t) => [t.slug, t]))
+    assert.equal(by[parentSlug].archived, true, 'parent is archived')
+    assert.equal(by[parentSlug].parentSlug, null)
+    assert.equal(by[childSlug].archived, false, 'child is active')
+    assert.equal(by[childSlug].parentSlug, parentSlug, 'child must stay linked to its archived parent (D2)')
+  } finally {
+    clearArchiveCache()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('buildBoard normalizes invalid links, keeps every card, and has no write side effect', async () => {
+  clearArchiveCache()
+  const root = mkdtempSync(path.join(tmpdir(), 'trellis-board-parent-'))
+  const childSlug = 'feat-08-18-board-child'
+  try {
+    const fs = mockFs(root)
+    const mkTask = (slug, parentSlug) => {
+      const dir = path.join(root, '.trellis', 'tasks', slug)
+      mkdirSync(dir, { recursive: true })
+      writeFileSync(
+        path.join(dir, 'task.json'),
+        JSON.stringify({
+          title: slug,
+          status: 'planning',
+          work: { type: 'feat', stage: 'prd' },
+          ...(parentSlug ? { parentSlug } : {}),
+        }),
+      )
+      return dir
+    }
+    const parentDir = mkTask('feat-08-18-board-parent', null)
+    const childDir = mkTask(childSlug, 'feat-08-18-board-parent')
+    const selfDir = mkTask('feat-08-18-board-self', 'feat-08-18-board-self')
+    const before = [parentDir, childDir, selfDir].map((d) => readFileSync(path.join(d, 'task.json'), 'utf8'))
+
+    const board = await buildBoard(fs, root, undefined)
+    assert.equal(board.tasks.length, 3, 'no card may be dropped by normalization')
+    const by = Object.fromEntries(board.tasks.map((t) => [t.slug, t]))
+    assert.equal(by['feat-08-18-board-parent'].parentSlug, null)
+    assert.equal(by[childSlug].parentSlug, 'feat-08-18-board-parent')
+    assert.equal(by['feat-08-18-board-self'].parentSlug, null)
+
+    const after = [parentDir, childDir, selfDir].map((d) => readFileSync(path.join(d, 'task.json'), 'utf8'))
+    assert.deepEqual(after, before, 'buildBoard must be pure-read')
+  } finally {
+    clearArchiveCache()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('cascadeParentStatus promotes parent to in_progress through the stage gate', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'trellis-cascade-ip-'))
+  const parentSlug = 'feat-08-18-cascade-parent'
+  try {
+    const fs = mockFs(root)
+    const parentDir = path.join(root, '.trellis', 'tasks', parentSlug)
+    mkdirSync(parentDir, { recursive: true })
+    writeFileSync(
+      path.join(parentDir, 'task.json'),
+      JSON.stringify({ title: 'Parent', status: 'planning', work: { type: 'feat', stage: 'prd' } }),
+    )
+    const childDir = path.join(root, '.trellis', 'tasks', 'feat-08-18-cascade-child')
+    mkdirSync(childDir, { recursive: true })
+    writeFileSync(
+      path.join(childDir, 'task.json'),
+      JSON.stringify({
+        title: 'Child',
+        status: 'in_progress',
+        work: { type: 'feat', stage: 'impl' },
+        parentSlug,
+      }),
+    )
+
+    const res = await cascadeParentStatus(fs, root, 'feat-08-18-cascade-child')
+    assert.equal(res.ok, true)
+    assert.equal(res.changed, true)
+    assert.equal(res.parentSlug, parentSlug)
+    assert.equal(res.status, 'in_progress')
+    const parent = JSON.parse(readFileSync(path.join(parentDir, 'task.json'), 'utf8'))
+    assert.equal(parent.status, 'in_progress')
+    assert.equal(parent.work.stage, TRACKS.feat.in_progress)
+    assert.equal(stagePhase('feat', parent.work.stage), 'in_progress', 'stage gate must pass')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('cascadeParentStatus completes parent with gate-passing steps when all siblings are completed', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'trellis-cascade-done-'))
+  const parentSlug = 'issue-08-18-cascade-parent'
+  try {
+    const fs = mockFs(root)
+    const parentDir = path.join(root, '.trellis', 'tasks', parentSlug)
+    mkdirSync(parentDir, { recursive: true })
+    writeFileSync(
+      path.join(parentDir, 'task.json'),
+      JSON.stringify({
+        title: 'Parent',
+        status: 'in_progress',
+        work: { type: 'issue', stage: 'fix' },
+        steps: [{ id: 'old', title: 'old pending step', status: 'pending', verification: 'human' }],
+      }),
+    )
+    for (const slug of ['issue-08-18-child-a', 'issue-08-18-child-b']) {
+      const dir = path.join(root, '.trellis', 'tasks', slug)
+      mkdirSync(dir, { recursive: true })
+      writeFileSync(
+        path.join(dir, 'task.json'),
+        JSON.stringify({ title: slug, status: 'completed', work: { type: 'issue', stage: 'fix-note' }, parentSlug }),
+      )
+    }
+
+    const res = await cascadeParentStatus(fs, root, 'issue-08-18-child-a')
+    assert.equal(res.ok, true)
+    assert.equal(res.changed, true)
+    const parent = JSON.parse(readFileSync(path.join(parentDir, 'task.json'), 'utf8'))
+    assert.equal(parent.status, 'completed')
+    assert.equal(parent.steps.length, TRACKS.issue.stages.length)
+    for (const step of parent.steps) {
+      assert.equal(step.status, 'completed')
+      assert.equal(step.verification, 'none')
+      assert.equal(step.verified, true)
+    }
+    assert.equal(checkStepsCompletion(parent.steps).ok, true, 'steps gate must pass')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('cascadeParentStatus does not rewrite steps of an already completed parent', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'trellis-cascade-stable-steps-'))
+  const parentSlug = 'issue-08-18-stable-parent'
+  try {
+    const fs = mockFs(root)
+    const parentDir = path.join(root, '.trellis', 'tasks', parentSlug)
+    mkdirSync(parentDir, { recursive: true })
+    // Hand-written, gate-passing steps that carry manual verification evidence.
+    const manualSteps = [
+      { id: 'manual-1', title: 'human step', status: 'completed', verification: 'human', verified: true, note: 'signed off' },
+      { id: 'manual-2', title: 'another', status: 'completed', verification: 'none', verified: true },
+    ]
+    writeFileSync(
+      path.join(parentDir, 'task.json'),
+      JSON.stringify({
+        title: 'Parent',
+        status: 'completed',
+        work: { type: 'issue', stage: 'fix-note' },
+        description: 'before',
+        steps: manualSteps,
+      }),
+    )
+    const childSlug = 'issue-08-18-stable-child'
+    const childDir = path.join(root, '.trellis', 'tasks', childSlug)
+    mkdirSync(childDir, { recursive: true })
+    writeFileSync(
+      path.join(childDir, 'task.json'),
+      JSON.stringify({ title: 'Child', status: 'completed', work: { type: 'issue', stage: 'fix-note' }, parentSlug }),
+    )
+
+    // Simulate a later, unrelated update of the child, then the cascade hook.
+    const childJson = JSON.parse(readFileSync(path.join(childDir, 'task.json'), 'utf8'))
+    childJson.description = 'unrelated later edit'
+    writeFileSync(path.join(childDir, 'task.json'), JSON.stringify(childJson))
+    const res = await cascadeParentStatus(fs, root, childSlug)
+
+    assert.equal(res.ok, true)
+    assert.equal(res.changed, false, 'already completed parent must not be written again')
+    const parent = JSON.parse(readFileSync(path.join(parentDir, 'task.json'), 'utf8'))
+    assert.deepEqual(parent.steps, manualSteps, 'manual verification evidence must be preserved')
+    assert.equal(parent.description, 'before')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('cascadeParentStatus skips an archived parent and a self-referencing child', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'trellis-cascade-skip-'))
+  try {
+    const fs = mockFs(root)
+    const archivedParent = path.join(root, '.trellis', 'tasks', 'archive', '2025-08', 'feat-08-18-archived')
+    mkdirSync(archivedParent, { recursive: true })
+    const archivedJson = JSON.stringify({ title: 'Archived', status: 'in_progress', work: { type: 'feat', stage: 'impl' } })
+    writeFileSync(path.join(archivedParent, 'task.json'), archivedJson)
+
+    const childDir = path.join(root, '.trellis', 'tasks', 'feat-08-18-child-of-archived')
+    mkdirSync(childDir, { recursive: true })
+    writeFileSync(
+      path.join(childDir, 'task.json'),
+      JSON.stringify({ title: 'Child', status: 'in_progress', work: { type: 'feat', stage: 'impl' }, parentSlug: 'feat-08-18-archived' }),
+    )
+    const skipped = await cascadeParentStatus(fs, root, 'feat-08-18-child-of-archived')
+    assert.equal(skipped.changed, false)
+    assert.match(skipped.reason, /archived/)
+    assert.equal(readFileSync(path.join(archivedParent, 'task.json'), 'utf8'), archivedJson, 'archived parent untouched')
+
+    const selfDir = path.join(root, '.trellis', 'tasks', 'feat-08-18-self-parent')
+    mkdirSync(selfDir, { recursive: true })
+    const selfJson = JSON.stringify({ title: 'Self', status: 'planning', work: { type: 'feat', stage: 'prd' }, parentSlug: 'feat-08-18-self-parent' })
+    writeFileSync(path.join(selfDir, 'task.json'), selfJson)
+    const selfRes = await cascadeParentStatus(fs, root, 'feat-08-18-self-parent')
+    assert.equal(selfRes.changed, false)
+    assert.equal(readFileSync(path.join(selfDir, 'task.json'), 'utf8'), selfJson, 'self reference must not rewrite')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('trellis_task_update handler mounts cascadeParentStatus before summary refresh', () => {
+  const indexPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'lib', 'index.js')
+  const source = readFileSync(indexPath, 'utf8')
+  const updateIdx = source.indexOf("name: 'trellis_task_update'")
+  const cascadeIdx = source.indexOf('await cascadeParentStatus(')
+  assert.ok(updateIdx > 0 && cascadeIdx > 0)
+  assert.ok(cascadeIdx > updateIdx, 'cascade must live inside the trellis_task_update handler')
+  const afterUpdate = source.slice(updateIdx)
+  const invalidateIdx = afterUpdate.indexOf('invalidateSummary(sessionId)')
+  assert.ok(invalidateIdx > 0 && afterUpdate.indexOf('await cascadeParentStatus(') < invalidateIdx, 'cascade must run before cache invalidation')
+})
+
+test('parentSlug tool schemas accept null/string via oneOf and reject numbers', () => {
+  const schema = { parentSlug: { oneOf: [{ type: 'string' }, { type: 'null' }] } }
+  assert.deepEqual(validateArgs(schema, { parentSlug: null }), [], 'null must clear the pointer')
+  assert.deepEqual(validateArgs(schema, { parentSlug: 'feat-08-18-parent' }), [], 'string must be accepted')
+  assert.notDeepEqual(validateArgs(schema, { parentSlug: 123 }), [], 'numbers must be rejected')
+
+  // Tie the test to the real schemas: both create/update declarations must use
+  // oneOf so a future revert to `type: 'string'` (which rejects null) is caught.
+  const indexPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'lib', 'index.js')
+  const source = readFileSync(indexPath, 'utf8')
+  const declarations = [...source.matchAll(/parentSlug:\s*\{([^\n]*)\}/g)].map((m) => m[1])
+  assert.equal(declarations.length, 2, 'create + update tool schemas each declare parentSlug')
+  for (const decl of declarations) {
+    assert.match(decl, /oneOf/, 'parentSlug schema must accept both string and null')
+    assert.match(decl, /type:\s*'null'/, 'parentSlug schema must include the null branch')
+  }
 })

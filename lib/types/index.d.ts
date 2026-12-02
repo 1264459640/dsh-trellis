@@ -70,6 +70,8 @@ export interface BoardTaskRecord {
   status: string
   workType: string | null
   stage: string | null
+  /** Optional single-parent pointer. On the wire always `string | null`, never `undefined`. */
+  parentSlug?: string | null
   phase: TrellisPhase
   /** `yyyy-mm` archive bucket (or `other`), null for active tasks. */
   month: string | null
